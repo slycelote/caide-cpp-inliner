@@ -45,6 +45,8 @@ bool DependenciesCollector::TraverseDecl(Decl* decl) {
 
 bool DependenciesCollector::TraverseType(clang::QualType qtype, bool TraverseQualifier) {
     (void)TraverseQualifier;
+    // AutoType within AutoTypeLoc is missing deduced type: https://github.com/llvm/llvm-project/issues/42259
+    // So we have to check for null
     const Type* type = qtype.getTypePtrOrNull();
     (void)type;
     dbg("TRAVERSE TYPE " <<
@@ -60,6 +62,7 @@ bool DependenciesCollector::TraverseType(clang::QualType qtype, bool TraverseQua
 }
 
 void DependenciesCollector::traverseSugaredSignature(const SugaredSignature& sig, bool traverseTypeLocs) {
+    dbg("Start synthetic traversal of sugared signature " << &sig << std::endl);
     for (const TemplateArgumentLoc& argLoc : sig.templateArgLocs)
         TraverseTemplateArgumentLoc(argLoc);
 
@@ -73,11 +76,14 @@ void DependenciesCollector::traverseSugaredSignature(const SugaredSignature& sig
 
     for (Expr* expr : sig.associatedConstraints)
         TraverseStmt(expr);
+    dbg("End synthetic traversal of sugared signature " << &sig << std::endl);
 }
 
 void DependenciesCollector::traverseTemplateSpecializationTypeImpl(
         const TemplateSpecializationType* tempSpecType, bool traverseTypeLocs)
 {
+    dbg("Start synthetic traversal of TemplateSpecializationType " << tempSpecType << std::endl);
+
     // Template specialized by this type.
     TemplateDecl* tempDecl = nullptr;
 
@@ -107,6 +113,8 @@ void DependenciesCollector::traverseTemplateSpecializationTypeImpl(
         SugaredSignature sig = substituteTemplateArguments(sema, tempDecl, writtenArgs, args);
         traverseSugaredSignature(sig, traverseTypeLocs);
     }
+
+    dbg("End synthetic traversal of TemplateSpecializationType " << tempSpecType << std::endl);
 }
 
 bool DependenciesCollector::TraverseTemplateSpecializationTypeLoc(
@@ -163,24 +171,30 @@ bool DependenciesCollector::TraverseAutoType(
         // XXX: We might need this in stdlib for transitive dependencies, but
         // substituteTemplateArguments takes too long.
         if (sourceManager.isInMainFile(getBeginLoc(conceptDecl))) {
-            llvm::SmallVector<TemplateArgument, 4> writtenArgs;
-            writtenArgs.push_back(TemplateArgument(autoType->getDeducedType()));
-            writtenArgs.append(autoType->getTypeConstraintArguments().begin(), autoType->getTypeConstraintArguments().end());
-            SugaredSignature sig = substituteTemplateArguments(sema, conceptDecl, writtenArgs, {});
-            traverseSugaredSignature(sig, /*traverseTypeLocs=*/false);
+            QualType deducedType = autoType->getDeducedType();
+            if (!deducedType.isNull()) {
+                llvm::SmallVector<TemplateArgument, 4> writtenArgs;
+                writtenArgs.push_back(TemplateArgument(deducedType));
+                writtenArgs.append(
+                    autoType->getTypeConstraintArguments().begin(),
+                    autoType->getTypeConstraintArguments().end());
+                SugaredSignature sig = substituteTemplateArguments(sema, conceptDecl, writtenArgs, {});
+                traverseSugaredSignature(sig, /*traverseTypeLocs=*/false);
+            }
         }
     }
     return true;
 }
 
 bool DependenciesCollector::TraverseVarDecl(VarDecl* valueDecl) {
-    dbg(CAIDE_FUNC);
     RecursiveASTVisitor::TraverseVarDecl(valueDecl);
 
     if (AutoType* autoType = valueDecl->getType().getTypePtr()->getContainedAutoType()) {
         // AutoType within AutoTypeLoc is missing deduced type: https://github.com/llvm/llvm-project/issues/42259
         // So we traverse the AutoType in addition to AutoTypeLoc.
+        dbg("Start synthetic traversal of AutoType " << autoType << std::endl);
         TraverseAutoType(autoType);
+        dbg("End synthetic traversal of AutoType " << autoType << std::endl);
     }
 
     return true;
@@ -542,7 +556,6 @@ bool DependenciesCollector::VisitClassTemplateDecl(ClassTemplateDecl* templateDe
 }
 
 bool DependenciesCollector::TraverseClassTemplateSpecializationDecl(ClassTemplateSpecializationDecl* specDecl) {
-    dbg(CAIDE_FUNC);
     RecursiveASTVisitor::TraverseClassTemplateSpecializationDecl(specDecl);
 
     llvm::PointerUnion<ClassTemplateDecl*, ClassTemplatePartialSpecializationDecl*>
